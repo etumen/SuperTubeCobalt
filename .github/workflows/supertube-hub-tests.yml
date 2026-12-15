@@ -1,0 +1,38 @@
+name: SuperTube Hub tests
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "cobalt/android/apk/app/src/**"
+      - ".github/workflows/supertube-hub-tests.yml"
+permissions:
+  contents: read
+jobs:
+  hub-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            cobalt/android/apk/app/src/app/java/dev/cobalt/app
+            cobalt/android/apk/app/src/test/java/dev/cobalt/app
+      - name: Run Hub contract tests on the JVM
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dependency in org.json:json:20250107 junit:junit:4.13.2 org.hamcrest:hamcrest-core:1.3; do
+            mvn -B -q dependency:get "-Dartifact=$dependency"
+          done
+          jars="$HOME/.m2/repository"
+          classpath="$jars/org/json/json/20250107/json-20250107.jar:$jars/junit/junit/4.13.2/junit-4.13.2.jar:$jars/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar"
+          android_jar="$ANDROID_HOME/platforms/android-36/android.jar"
+          if [[ ! -f "$android_jar" ]]; then sdkmanager "platforms;android-36"; fi
+          app=cobalt/android/apk/app/src
+          source="$app/app/java/dev/cobalt/app"
+          classes=$(mktemp -d)
+          javac -encoding UTF-8 -cp "$classpath:$android_jar" -d "$classes" \
+            "$source/HubMembership.java" "$source/HubRelease.java" \
+            "$app/test/java/dev/cobalt/app/HubMembershipTest.java"
+          java -cp "$classes:$classpath:$android_jar" org.junit.runner.JUnitCore dev.cobalt.app.HubMembershipTest

@@ -36,7 +36,7 @@ import org.json.JSONObject;
 final class HubMembership {
   enum Status {
     ACTIVE, EXPIRED, RECOVERY, BLOCKED, DEVICE_LIMIT, DEVICE_CLASS_LIMIT,
-    DEVICE_CLASS_REQUIRED, UNAVAILABLE
+    DEVICE_CLASS_REQUIRED, UPDATE_REQUIRED, UNAVAILABLE
   }
 
   private static final String PRODUCT = "SUPERTUBE";
@@ -121,6 +121,13 @@ final class HubMembership {
     return status == 404 && (code.isEmpty() || "NOT_FOUND".equals(code));
   }
 
+  static Intent agentHome() {
+    return new Intent(Intent.ACTION_MAIN)
+        .addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
+        .setClassName(AGENT_PACKAGE, AGENT_PACKAGE + ".MainActivity")
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+  }
+
   static Intent handoffRequest(DeviceAuthorization authorization, boolean legacy) {
     Intent intent = new Intent(legacy ? "net.isinnet.agent.APP_HANDOFF"
         : "net.isinnet.agent.APP_HANDOFF_TICKET")
@@ -166,6 +173,7 @@ final class HubMembership {
   }
 
   static Status deniedStatus(int status, String code) {
+    if (status == 426 && "APP_VERSION_TOO_OLD".equals(code)) return Status.UPDATE_REQUIRED;
     switch (code) {
       case "DEVICE_LIMIT_REACHED": return Status.DEVICE_LIMIT;
       case "DEVICE_CLASS_LIMIT_REACHED": return Status.DEVICE_CLASS_LIMIT;
@@ -221,32 +229,40 @@ final class HubMembership {
       if (tokens == null) return new Result(Status.RECOVERY);
 
       long startedAt = SystemClock.elapsedRealtime();
-      Response response = apiRequest("/v1/bootstrap", tokens.accessToken);
+      long installed = appBuild();
+      Response response = apiRequest("/v1/bootstrap", tokens.accessToken, installed);
       if (response.status == 401) {
         tokens = refresh(tokens);
         if (tokens == null) return new Result(Status.RECOVERY);
-        response = apiRequest("/v1/bootstrap", tokens.accessToken);
+        response = apiRequest("/v1/bootstrap", tokens.accessToken, installed);
       }
-      if (response.status == 200) {
-        JSONObject subscription = response.body.getJSONObject("subscription");
-        long seconds = subscription.getLong("remainingSeconds");
-        if ("ACTIVE".equals(subscription.getString("status"))
-            && response.body.getJSONObject("entitlements").getBoolean(PRODUCT)
-            && !response.body.getJSONObject("device").getBoolean("revoked")
-            && seconds > 0) {
-          long deadline = startedAt + Math.max(0, seconds) * 1000L;
-          if (deadline > SystemClock.elapsedRealtime()) {
-            return new Result(Status.ACTIVE, deadline, recheckIntervalMillis(response.body));
-          }
-        }
-        return new Result(Status.EXPIRED);
-      }
-
-      return new Result(deniedStatus(response.status, response.errorCode()));
+      return bootstrapResult(response, installed, startedAt, SystemClock.elapsedRealtime());
     } catch (Exception ignored) {
       // Keep the saved refresh token when Hub is temporarily unavailable.
     }
     return new Result(Status.UNAVAILABLE);
+  }
+
+  static Result bootstrapResult(Response response, long installed, long startedAt, long now)
+      throws org.json.JSONException {
+    if (response.status != 200) {
+      Status denied = deniedStatus(response.status, response.errorCode());
+      return denied == Status.UPDATE_REQUIRED
+          ? new Result(denied, 0, 0, HubRelease.required(response.body)) : new Result(denied);
+    }
+    JSONObject subscription = response.body.getJSONObject("subscription");
+    long seconds = subscription.getLong("remainingSeconds");
+    if (!"ACTIVE".equals(subscription.getString("status"))
+        || !response.body.getJSONObject("entitlements").getBoolean(PRODUCT)
+        || response.body.getJSONObject("device").getBoolean("revoked")
+        || seconds <= 0 || seconds > (Long.MAX_VALUE - startedAt) / 1000L) {
+      return new Result(Status.EXPIRED);
+    }
+    long deadline = startedAt + seconds * 1000L;
+    if (deadline <= now) return new Result(Status.EXPIRED);
+    HubRelease release = new HubRelease(response.body.optJSONObject("app"), installed, false);
+    if (release.required) return new Result(Status.UPDATE_REQUIRED, 0, 0, release);
+    return new Result(Status.ACTIVE, deadline, recheckIntervalMillis(response.body), release);
   }
 
   private StoredTokens ensureUsable(StoredTokens tokens) throws Exception {
@@ -353,7 +369,7 @@ final class HubMembership {
     }
   }
 
-  private Response apiRequest(String path, String token) throws Exception {
+  private Response apiRequest(String path, String token, long installed) throws Exception {
     HttpURLConnection connection =
         (HttpURLConnection) URI.create(API_BASE + path).toURL().openConnection();
     try {
@@ -364,7 +380,7 @@ final class HubMembership {
       connection.setUseCaches(false);
       connection.setRequestProperty("Accept", "application/json");
       connection.setRequestProperty("Authorization", "Bearer " + token);
-      connection.setRequestProperty("X-Isinnet-App-Build", Long.toString(appBuild()));
+      connection.setRequestProperty("X-Isinnet-App-Build", Long.toString(installed));
       int status = connection.getResponseCode();
       return new Response(status, readJson(connection, status));
     } finally {
@@ -505,12 +521,14 @@ final class HubMembership {
     final Status status;
     final long deadline;
     final long recheckAfterMillis;
+    final HubRelease release;
 
     Result(Status status) {
-      this(status, 0, 0);
+      this(status, 0, 0, HubRelease.EMPTY);
     }
 
-    Result(Status status, long deadline, long recheckAfterMillis) {
+    Result(Status status, long deadline, long recheckAfterMillis, HubRelease release) {
+      this.release = release;
       this.status = status;
       this.deadline = deadline;
       this.recheckAfterMillis = recheckAfterMillis;

@@ -156,6 +156,9 @@ final class HubMembership {
         output.write(body);
       }
       int status = connection.getResponseCode();
+      if (status == HttpURLConnection.HTTP_NO_CONTENT) {
+        return new Response(status, new JSONObject());
+      }
       return new Response(status, readJson(connection, status));
     } finally {
       connection.disconnect();

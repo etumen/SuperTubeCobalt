@@ -53,7 +53,13 @@
     {% block extra_uses_permissions %}
     {% endblock %}
 
-    <application android:name="{% block application_name %}dev.cobalt.app.CobaltApplication{% endblock %}"
+  {% if manifest_package == 'net.isinnet.supertube' %}
+  <queries>
+    <package android:name="net.isinnet.agent" />
+  </queries>
+{% endif %}
+
+  <application android:name="{% block application_name %}dev.cobalt.app.CobaltApplication{% endblock %}"
             android:icon="@mipmap/ic_app"
             android:banner="@drawable/app_banner"
             android:zygotePreloadName="org.chromium.content_public.app.ZygotePreload"

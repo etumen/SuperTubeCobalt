@@ -36,6 +36,8 @@ public final class SuperTubeMembershipActivity extends Activity {
   private boolean visible;
   private boolean recoverWhenPolling;
   private HubMembership.DeviceAuthorization pendingAuthorization;
+  private boolean pendingLegacyHandoff;
+  private HubMembership.DeviceAuthorization pendingLegacyRetry;
   private final Runnable poll = () -> verify(recoverWhenPolling);
 
   @Override
@@ -71,7 +73,13 @@ public final class SuperTubeMembershipActivity extends Activity {
   protected void onStart() {
     super.onStart();
     visible = true;
-    if (!busy) verify(true);
+    if (pendingLegacyRetry != null) {
+      HubMembership.DeviceAuthorization authorization = pendingLegacyRetry;
+      pendingLegacyRetry = null;
+      launchHandoff(authorization, true);
+    } else if (!busy) {
+      verify(true);
+    }
   }
 
   @Override
@@ -98,21 +106,8 @@ public final class SuperTubeMembershipActivity extends Activity {
     executor.execute(() -> {
       try {
         HubMembership.DeviceAuthorization authorization = membership.beginAuthorization();
-        Intent intent = HubMembership.handoffRequest(authorization);
-        runOnUiThread(() -> {
-          if (!visible || isFinishing() || isDestroyed()) {
-            busy = false;
-            return;
-          }
-          pendingAuthorization = authorization;
-          try {
-            startActivityForResult(intent, REQUEST_HANDOFF);
-          } catch (Exception error) {
-            pendingAuthorization = null;
-            busy = false;
-            showUnavailable();
-          }
-        });
+        boolean legacy = !membership.supportsTicketHandoff();
+        runOnUiThread(() -> launchHandoff(authorization, legacy));
       } catch (Exception error) {
         runOnUiThread(() -> {
           busy = false;
@@ -120,6 +115,32 @@ public final class SuperTubeMembershipActivity extends Activity {
         });
       }
     });
+  }
+
+  private void launchHandoff(HubMembership.DeviceAuthorization authorization, boolean legacy) {
+    if (isFinishing() || isDestroyed()) return;
+    if (!visible) {
+      if (legacy) pendingLegacyRetry = authorization;
+      else busy = false;
+      return;
+    }
+    pendingAuthorization = authorization;
+    pendingLegacyHandoff = legacy;
+    try {
+      startActivityForResult(HubMembership.handoffRequest(authorization, legacy), REQUEST_HANDOFF);
+    } catch (android.content.ActivityNotFoundException error) {
+      pendingAuthorization = null;
+      if (!legacy) {
+        launchHandoff(authorization, true);
+      } else {
+        busy = false;
+        showUnavailable();
+      }
+    } catch (SecurityException error) {
+      pendingAuthorization = null;
+      busy = false;
+      showUnavailable();
+    }
   }
 
   private void onResult(HubMembership.Result result, boolean allowHandoff) {
@@ -143,6 +164,15 @@ public final class SuperTubeMembershipActivity extends Activity {
     switch (result.status) {
       case EXPIRED:
         title.setText("SuperTube �yeli�iniz sona erdi.");
+        break;
+      case DEVICE_LIMIT:
+        title.setText("Cihaz kotanız dolu. IŞINNET Agent > Ayarlar > Cihaz kotası ve değiştirme.");
+        break;
+      case DEVICE_CLASS_LIMIT:
+        title.setText("Bu cihaz türünün kotası dolu. IŞINNET Agent > Ayarlar > Cihaz kotası ve değiştirme.");
+        break;
+      case DEVICE_CLASS_REQUIRED:
+        title.setText("Cihaz türü doğrulanmalı. IŞINNET Agent > Ayarlar > Cihaz kotası ve değiştirme.");
         break;
       case BLOCKED:
         title.setText("Bu cihazda SuperTube eri�imi do�rulanamad�.");
@@ -172,17 +202,51 @@ public final class SuperTubeMembershipActivity extends Activity {
     if (requestCode != REQUEST_HANDOFF) return;
 
     HubMembership.DeviceAuthorization authorization = pendingAuthorization;
+    boolean legacy = pendingLegacyHandoff;
     pendingAuthorization = null;
-    if (resultCode != RESULT_OK || authorization == null) {
+    if (authorization == null) {
       busy = false;
       showUnavailable();
       return;
     }
+    if (resultCode != RESULT_OK) {
+      String code = data == null ? "" : data.getStringExtra("errorCode");
+      if (!legacy && "HANDOFF_UNSUPPORTED".equals(code)) {
+        launchHandoff(authorization, true);
+      } else if (code != null && !code.isEmpty()) {
+        onResult(new HubMembership.Result(HubMembership.deniedStatus(403, code)), false);
+      } else {
+        busy = false;
+        showUnavailable();
+      }
+      return;
+    }
 
-    title.setText("SuperTube oturumu haz�rlan�yor.");
+    String ticket = data == null ? null : data.getStringExtra("handoffTicket");
+    title.setText("SuperTube oturumu hazırlanıyor.");
     executor.execute(() -> {
-      HubMembership.Result result = membership.completeAuthorization(authorization);
-      runOnUiThread(() -> onResult(result, false));
+      try {
+        if (!legacy) {
+          HubMembership.Response reply = membership.redeemTicket(authorization, ticket);
+          if (HubMembership.ticketRouteUnavailable(reply.status, reply.errorCode())) {
+            runOnUiThread(() -> launchHandoff(authorization, true));
+            return;
+          }
+          if (reply.status != 204) {
+            HubMembership.Result denied = new HubMembership.Result(
+                HubMembership.deniedStatus(reply.status, reply.errorCode()));
+            runOnUiThread(() -> onResult(denied, false));
+            return;
+          }
+        }
+        HubMembership.Result result = membership.completeAuthorization(authorization);
+        runOnUiThread(() -> onResult(result, false));
+      } catch (Exception error) {
+        runOnUiThread(() -> {
+          busy = false;
+          showUnavailable();
+        });
+      }
     });
   }
 

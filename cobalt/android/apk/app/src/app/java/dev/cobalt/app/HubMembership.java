@@ -24,6 +24,8 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -32,9 +34,14 @@ import javax.crypto.spec.GCMParameterSpec;
 import org.json.JSONObject;
 
 final class HubMembership {
-  enum Status { ACTIVE, EXPIRED, RECOVERY, BLOCKED, UNAVAILABLE }
+  enum Status {
+    ACTIVE, EXPIRED, RECOVERY, BLOCKED, DEVICE_LIMIT, DEVICE_CLASS_LIMIT,
+    DEVICE_CLASS_REQUIRED, UNAVAILABLE
+  }
 
   private static final String PRODUCT = "SUPERTUBE";
+  private static final String AGENT_PACKAGE = "net.isinnet.agent";
+  private static final int MIN_TICKET_AGENT_BUILD = 11;
   private static final String CLIENT_ID = "supertube-tv";
   private static final String OAUTH_SCOPE = "openid offline_access app:bootstrap";
   private static final String API_BASE = "https://api.isinnet.net";
@@ -45,6 +52,9 @@ final class HubMembership {
   private static final int DEFAULT_RECHECK_SECONDS = 3600;
   private static final int URL_SAFE = android.util.Base64.URL_SAFE
       | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING;
+
+  private static final Object IDENTITY_LOCK = new Object();
+  private static final SecureRandom RANDOM = new SecureRandom();
 
   private static long leaseUntil;
   private static long recheckAt;
@@ -83,17 +93,90 @@ final class HubMembership {
           {"scope", OAUTH_SCOPE},
         },
         true);
+    byte[] random = new byte[32];
+    RANDOM.nextBytes(random);
+    String verifier = android.util.Base64.encodeToString(random, URL_SAFE);
+    byte[] digest = MessageDigest.getInstance("SHA-256")
+        .digest(verifier.getBytes(StandardCharsets.US_ASCII));
+    String challenge = android.util.Base64.encodeToString(digest, URL_SAFE);
     return new DeviceAuthorization(
         response.getString("device_code"),
         response.getString("user_code"),
         response.getInt("expires_in"),
-        response.getInt("interval"));
+        response.getInt("interval"), verifier, challenge);
   }
 
-  static Intent handoffRequest(DeviceAuthorization authorization) {
-    return new Intent("net.isinnet.agent.APP_HANDOFF")
-        .setClassName("net.isinnet.agent", "net.isinnet.agent.AppHandoffActivity")
+  @SuppressWarnings("deprecation")
+  boolean supportsTicketHandoff() {
+    try {
+      PackageInfo info = context.getPackageManager().getPackageInfo(AGENT_PACKAGE, 0);
+      return (Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode)
+          >= MIN_TICKET_AGENT_BUILD;
+    } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+      return false;
+    }
+  }
+
+  static boolean ticketRouteUnavailable(int status, String code) {
+    return status == 404 && (code.isEmpty() || "NOT_FOUND".equals(code));
+  }
+
+  static Intent handoffRequest(DeviceAuthorization authorization, boolean legacy) {
+    Intent intent = new Intent(legacy ? "net.isinnet.agent.APP_HANDOFF"
+        : "net.isinnet.agent.APP_HANDOFF_TICKET")
+        .setClassName(AGENT_PACKAGE, AGENT_PACKAGE + ".AppHandoffActivity")
         .putExtra("userCode", authorization.userCode);
+    if (!legacy) intent.putExtra("codeChallenge", authorization.challenge);
+    return intent;
+  }
+
+  Response redeemTicket(DeviceAuthorization authorization, String ticket) throws Exception {
+    if (ticket == null || !ticket.matches("[A-Za-z0-9_-]{43}")) {
+      throw new GeneralSecurityException("Invalid Agent handoff ticket");
+    }
+    byte[] body = new JSONObject()
+        .put("ticket", ticket)
+        .put("clientId", CLIENT_ID)
+        .put("deviceCode", authorization.deviceCode)
+        .put("codeVerifier", authorization.verifier)
+        .toString().getBytes(StandardCharsets.UTF_8);
+    HttpURLConnection connection = (HttpURLConnection) URI.create(
+        API_BASE + "/v1/agent/app-handoffs/redeem").toURL().openConnection();
+    try {
+      connection.setRequestMethod("POST");
+      connection.setInstanceFollowRedirects(false);
+      connection.setConnectTimeout(8000);
+      connection.setReadTimeout(8000);
+      connection.setUseCaches(false);
+      connection.setDoOutput(true);
+      connection.setRequestProperty("Accept", "application/json");
+      connection.setRequestProperty("Content-Type", "application/json");
+      connection.setFixedLengthStreamingMode(body.length);
+      try (OutputStream output = connection.getOutputStream()) {
+        output.write(body);
+      }
+      int status = connection.getResponseCode();
+      return new Response(status, readJson(connection, status));
+    } finally {
+      connection.disconnect();
+    }
+  }
+
+  static Status deniedStatus(int status, String code) {
+    switch (code) {
+      case "DEVICE_LIMIT_REACHED": return Status.DEVICE_LIMIT;
+      case "DEVICE_CLASS_LIMIT_REACHED": return Status.DEVICE_CLASS_LIMIT;
+      case "DEVICE_CLASS_REQUIRED": return Status.DEVICE_CLASS_REQUIRED;
+      case "DEVICE_REVOKED": return Status.BLOCKED;
+      case "SUBSCRIPTION_EXPIRED":
+      case "SUBSCRIPTION_PAUSED":
+      case "APP_NOT_ENTITLED":
+        if (status == 403) return Status.EXPIRED;
+        break;
+      default:
+        break;
+    }
+    return status == 403 || status == 409 || status == 426 ? Status.BLOCKED : Status.UNAVAILABLE;
   }
 
   Result completeAuthorization(DeviceAuthorization authorization) {
@@ -156,15 +239,7 @@ final class HubMembership {
         return new Result(Status.EXPIRED);
       }
 
-      JSONObject error = response.body.optJSONObject("error");
-      String code = error == null ? "" : error.optString("code");
-      if (response.status == 403 && ("SUBSCRIPTION_EXPIRED".equals(code)
-          || "SUBSCRIPTION_PAUSED".equals(code) || "APP_NOT_ENTITLED".equals(code))) {
-        return new Result(Status.EXPIRED);
-      }
-      if (response.status == 403 || response.status == 409 || response.status == 426) {
-        return new Result(Status.BLOCKED);
-      }
+      return new Result(deniedStatus(response.status, response.errorCode()));
     } catch (Exception ignored) {
       // Keep the saved refresh token when Hub is temporarily unavailable.
     }
@@ -310,14 +385,16 @@ final class HubMembership {
   }
 
   private String installationId() {
-    SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-    String existing = prefs.getString(INSTALLATION_ID, null);
-    if (existing != null && !existing.isEmpty()) return existing;
-    String created = UUID.randomUUID().toString();
-    if (!prefs.edit().putString(INSTALLATION_ID, created).commit()) {
-      throw new IllegalStateException("Could not persist installation id");
+    synchronized (IDENTITY_LOCK) {
+      SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+      String existing = prefs.getString(INSTALLATION_ID, null);
+      if (existing != null && !existing.isEmpty()) return existing;
+      String created = UUID.randomUUID().toString();
+      if (!prefs.edit().putString(INSTALLATION_ID, created).commit()) {
+        throw new IllegalStateException("Could not persist installation id");
+      }
+      return created;
     }
-    return created;
   }
 
   @SuppressWarnings("deprecation")
@@ -402,16 +479,22 @@ final class HubMembership {
     final String userCode;
     final int expiresInSeconds;
     final int intervalSeconds;
+    final String verifier;
+    final String challenge;
 
     DeviceAuthorization(
         String deviceCode,
         String userCode,
         int expiresInSeconds,
-        int intervalSeconds) {
+        int intervalSeconds,
+        String verifier,
+        String challenge) {
       this.deviceCode = deviceCode;
       this.userCode = userCode;
       this.expiresInSeconds = expiresInSeconds;
       this.intervalSeconds = intervalSeconds;
+      this.verifier = verifier;
+      this.challenge = challenge;
     }
   }
 
@@ -443,13 +526,18 @@ final class HubMembership {
     }
   }
 
-  private static final class Response {
+  static final class Response {
     final int status;
     final JSONObject body;
 
     Response(int status, JSONObject body) {
       this.status = status;
       this.body = body;
+    }
+
+    String errorCode() {
+      JSONObject error = body.optJSONObject("error");
+      return error == null ? "" : error.optString("code");
     }
   }
 

@@ -6,6 +6,7 @@ package dev.cobalt.app;
 import android.app.Activity;
 import android.app.SearchManager;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -16,7 +17,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
@@ -32,6 +35,11 @@ public final class SuperTubeMembershipActivity extends Activity {
   private HubMembership membership;
   private TextView title;
   private Button retry;
+  private Button openAgent;
+  private Button proceed;
+  private ScrollView details;
+  private TextView message;
+  private SharedPreferences notices;
   private boolean busy;
   private boolean visible;
   private boolean recoverWhenPolling;
@@ -56,14 +64,43 @@ public final class SuperTubeMembershipActivity extends Activity {
     title.setTextColor(Color.WHITE);
     title.setTextSize(24);
     title.setGravity(Gravity.CENTER);
-    title.setText("SuperTube �yeli�iniz kontrol ediliyor.");
+    title.setText("SuperTube üyeliğiniz kontrol ediliyor.");
     layout.addView(title);
+
+    notices = getSharedPreferences("supertube_release_notices", MODE_PRIVATE);
+    details = new ScrollView(this);
+    message = new TextView(this);
+    message.setTextSize(18);
+    message.setTextColor(Color.LTGRAY);
+    message.setPadding(padding, padding / 2, padding, padding / 2);
+    details.addView(message);
+    details.setVisibility(View.GONE);
+    layout.addView(details, new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
+
+    LinearLayout actions = new LinearLayout(this);
+    actions.setGravity(Gravity.CENTER);
+    openAgent = new Button(this);
+    openAgent.setText("IŞINNET Agent'ı aç");
+    openAgent.setVisibility(View.GONE);
+    openAgent.setOnClickListener(view -> {
+      try {
+        startActivity(HubMembership.agentHome());
+      } catch (android.content.ActivityNotFoundException | SecurityException error) {
+        Toast.makeText(this, "IŞINNET Agent açılamadı.", Toast.LENGTH_LONG).show();
+      }
+    });
+    actions.addView(openAgent);
+    proceed = new Button(this);
+    proceed.setVisibility(View.GONE);
+    actions.addView(proceed);
 
     retry = new Button(this);
     retry.setText("Tekrar Dene");
     retry.setOnClickListener(view -> verify(true));
     retry.setVisibility(View.GONE);
-    layout.addView(retry);
+    actions.addView(retry);
+    layout.addView(actions);
 
     setContentView(layout);
     verify(true);
@@ -92,6 +129,11 @@ public final class SuperTubeMembershipActivity extends Activity {
   private void verify(boolean allowHandoff) {
     if (busy) return;
     busy = true;
+    title.setText("SuperTube üyeliğiniz kontrol ediliyor.");
+    details.setVisibility(View.GONE);
+    openAgent.setVisibility(View.GONE);
+    proceed.setVisibility(View.GONE);
+    proceed.setOnClickListener(null);
     retry.setEnabled(false);
     retry.setVisibility(View.GONE);
     handler.removeCallbacks(poll);
@@ -102,7 +144,7 @@ public final class SuperTubeMembershipActivity extends Activity {
   }
 
   private void beginAgentApproval() {
-    title.setText("I�INNET Agent �zerinden SuperTube etkinle�tiriliyor.");
+    title.setText("IŞINNET Agent üzerinden SuperTube etkinleştiriliyor.");
     executor.execute(() -> {
       try {
         HubMembership.DeviceAuthorization authorization = membership.beginAuthorization();
@@ -154,16 +196,19 @@ public final class SuperTubeMembershipActivity extends Activity {
     busy = false;
     if (result.status == HubMembership.Status.ACTIVE) {
       if (!visible) return;
-      HubMembership.useLease(result);
-      startActivity(playbackIntent());
-      finish();
+      showRelease(result, false);
+      return;
+    }
+    if (result.status == HubMembership.Status.UPDATE_REQUIRED) {
+      HubMembership.clearLease();
+      showRelease(result, true);
       return;
     }
 
     recoverWhenPolling = result.status == HubMembership.Status.EXPIRED;
     switch (result.status) {
       case EXPIRED:
-        title.setText("SuperTube �yeli�iniz sona erdi.");
+        title.setText("SuperTube üyeliğiniz sona erdi.");
         break;
       case DEVICE_LIMIT:
         title.setText("Cihaz kotanız dolu. IŞINNET Agent > Ayarlar > Cihaz kotası ve değiştirme.");
@@ -175,10 +220,10 @@ public final class SuperTubeMembershipActivity extends Activity {
         title.setText("Cihaz türü doğrulanmalı. IŞINNET Agent > Ayarlar > Cihaz kotası ve değiştirme.");
         break;
       case BLOCKED:
-        title.setText("Bu cihazda SuperTube eri�imi do�rulanamad�.");
+        title.setText("Bu cihazda SuperTube erişimi doğrulanamadı.");
         break;
       default:
-        title.setText("Ba�lant� kurulamad�. Daha sonra tekrar deneyin.");
+        title.setText("Bağlantı kurulamadı. Daha sonra tekrar deneyin.");
         break;
     }
     retry.setVisibility(View.VISIBLE);
@@ -187,9 +232,73 @@ public final class SuperTubeMembershipActivity extends Activity {
     if (visible) handler.postDelayed(poll, 30000);
   }
 
+  private void showRelease(HubMembership.Result result, boolean required) {
+    HubRelease release = result.release;
+    boolean update = required || release.offerUpdate(notices.getLong("deferredBuild", 0),
+        notices.getLong("deferredAt", 0), System.currentTimeMillis());
+    List<HubRelease.Notice> unread = release.unread(notices.getAll());
+    if (!update && unread.isEmpty()) {
+      play(result);
+      return;
+    }
+
+    StringBuilder body = new StringBuilder();
+    if (update) {
+      title.setText(required ? "SuperTube güncellemesi gerekli" : "Yeni SuperTube sürümü");
+      if (!release.version.isEmpty()) body.append("SuperTube ").append(release.version).append("\n");
+      body.append("Güncellemeyi IŞINNET Agent üzerinden yükleyin.");
+      if (!release.notes.isEmpty()) body.append("\n\n").append(release.notes);
+      openAgent.setVisibility(View.VISIBLE);
+    } else {
+      title.setText("SuperTube bildirimleri");
+    }
+    for (HubRelease.Notice notice : unread) {
+      if (body.length() > 0) body.append("\n\n");
+      switch (notice.kind) {
+        case "content": body.append("Yeni içerik"); break;
+        case "updates": body.append("Güncelleme"); break;
+        default: body.append("Duyuru"); break;
+      }
+      body.append("\n").append(notice.message);
+    }
+    message.setText(body.toString());
+    details.scrollTo(0, 0);
+    details.setVisibility(View.VISIBLE);
+    if (required) {
+      retry.setVisibility(View.VISIBLE);
+      retry.setEnabled(true);
+      openAgent.requestFocus();
+      return;
+    }
+
+    // Record only acknowledged notices. Never persist a lease or an update exemption.
+    proceed.setText(update ? "Daha sonra" : "Devam et");
+    proceed.setVisibility(View.VISIBLE);
+    proceed.setOnClickListener(view -> {
+      if (busy || !visible || isFinishing()) return;
+      SharedPreferences.Editor editor = notices.edit();
+      for (HubRelease.Notice notice : unread) editor.putString(notice.kind, notice.id);
+      if (update) {
+        editor.putLong("deferredBuild", release.build);
+        editor.putLong("deferredAt", System.currentTimeMillis());
+      }
+      editor.apply();
+      // A long read may outlive the original lease or a change of policy.
+      verify(false);
+    });
+    proceed.requestFocus();
+  }
+
+  private void play(HubMembership.Result result) {
+    if (!visible || result.status != HubMembership.Status.ACTIVE) return;
+    HubMembership.useLease(result);
+    startActivity(playbackIntent());
+    finish();
+  }
+
   private void showUnavailable() {
     if (isFinishing() || isDestroyed()) return;
-    title.setText("I�INNET Agent veya Hub ba�lant�s� kurulamad�.");
+    title.setText("IŞINNET Agent veya Hub bağlantısı kurulamadı.");
     retry.setVisibility(View.VISIBLE);
     retry.setEnabled(true);
     retry.requestFocus();
